@@ -89,21 +89,27 @@ extern "C" int tf_power(void* ctx, int mode_bits, int64_t* rc_out) {
   return rc_hvx ? rc_hvx : rc_dcvs;
 }
 
+static unsigned int vtcm_try_acquire(compute_res_attr_t* a, unsigned int size, unsigned char single_page, int no_clear,
+                                     unsigned int timeout_us) {
+  if (HAP_compute_res_attr_init(a) != 0) return 0;
+  if (HAP_compute_res_attr_set_vtcm_param(a, size, single_page) != 0) return 0;
+  if (no_clear) HAP_compute_res_attr_set_vtcm_clear_on_release(a, 0);   // best effort (unsupported: ignored)
+  return HAP_compute_res_acquire(a, timeout_us);
+}
+
 extern "C" int tf_vtcm_acquire(tf_vtcm* v, unsigned int size, unsigned int timeout_us) {
   if (v->ctx) return TF_ERR_STATE;
   compute_res_attr_t a;
   const uint64_t t0 = tf_ticks();
-  if (HAP_compute_res_attr_init(&a) != 0) return TF_ERR_VTCM;
-  if (HAP_compute_res_attr_set_vtcm_param(&a, size, 1) != 0) return TF_ERR_VTCM;
-  if (v->no_clear) HAP_compute_res_attr_set_vtcm_clear_on_release(&a, 0);   // best effort (unsupported: ignored)
-  unsigned int ctx = HAP_compute_res_acquire(&a, timeout_us);
+  unsigned int ctx = vtcm_try_acquire(&a, size, 1, v->no_clear, timeout_us);
+  if (!ctx) ctx = vtcm_try_acquire(&a, size, 0, v->no_clear, timeout_us);   // multi-page fallback (e.g. 4 MB VTCM backed by smaller pages)
   const uint64_t t1 = tf_ticks();
   v->acquire_ticks = t1 - t0;
   if (!ctx) return TF_ERR_VTCM;
   v->ctx = ctx;
   v->ptr = HAP_compute_res_attr_get_vtcm_ptr(&a);
   v->size = size;
-  if (!v->ptr) { HAP_compute_res_release(ctx); v->ctx = 0; return TF_ERR_VTCM; }
+  if (!v->ptr) { HAP_compute_res_release(ctx); v->ctx = 0; v->size = 0; return TF_ERR_VTCM; }
   return 0;
 }
 
