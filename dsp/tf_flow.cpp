@@ -1743,7 +1743,7 @@ int bac_init_auto(tf_flow* f, int img_w, int img_h, const uint8_t* h_in, uint8_t
   return 0;
 }
 
-size_t gen_r64_vtcm_need(int img_w, int ow, int threads, bool bac, bool rot) {
+size_t gen_ring_vtcm_need(int img_w, int ow, int threads, int R, bool bac, bool rot) {
   const int w_p64 = tf_gen::round64_i(img_w);
   const int ow_p64 = tf_gen::round64_i(ow);
   const int n_xchunks = w_p64 >> 6;
@@ -1757,7 +1757,8 @@ size_t gen_r64_vtcm_need(int img_w, int ow, int threads, bool bac, bool rot) {
   const size_t work_total = (size_t)threads * tf_gen::round128(wo);
   const size_t img_rsw = tf_gen::round128((size_t)(32 + img_w + 2) * 4u);
   const size_t db_rsw = tf_gen::round128((size_t)(ow + 2) * 4u + 128u);
-  const size_t rings = 2u * tf_gen::round128(65u * img_rsw) + 4u * tf_gen::round128(33u * db_rsw);
+  const size_t rings = 2u * tf_gen::round128((size_t)(R + 1) * img_rsw) +
+                       4u * tf_gen::round128((size_t)((R >> 1) + 1) * db_rsw);
   const size_t rot_b = rot ? (size_t)32u * tf_gen::round128((size_t)img_w * 4u) : 0u;
   return 128u + shared + work_total + rings + rot_b + 1024u;
 }
@@ -2284,13 +2285,17 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     uint8_t* gen_vt = f->vt + f->gen_vtcm_off;
     size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
     if (f->vtcm_4m) {
-      const size_t need_r64 = gen_r64_vtcm_need(img_w, l0.w, f->threads, bac_ready, out_rot != 0);
-      if (f->vtcm_4m != 1 || f->gen_vtcm_off == 0 || gen_vtcm_avail < need_r64) {
+      const size_t full_avail = (f->vtcm_need > w4_res) ? (f->vtcm_need - w4_res) : 0u;
+      const size_t need_r128 = gen_ring_vtcm_need(img_w, l0.w, f->threads, 128, bac_ready, out_rot != 0);
+      const size_t need_r64 = gen_ring_vtcm_need(img_w, l0.w, f->threads, 64, bac_ready, out_rot != 0);
+      // Stay in the disjoint tail only if it matches the ring tier (R=128) achievable in the full 4 MB VTCM.
+      const size_t tail_need = (full_avail >= need_r128) ? need_r128 : need_r64;
+      if (f->vtcm_4m != 1 || f->gen_vtcm_off == 0 || gen_vtcm_avail < tail_need) {
         // Reclaim the full 4 MB VTCM for Stage 3 so 1080p/1440p run at R=128 and 4K at R=64.
         // Next flow call reloads prev (and cur on gen_only) from DDR backing stores.
         f->vtcm_valid = 0;
         gen_vt = f->vt;
-        gen_vtcm_avail = (f->vtcm_need > w4_res) ? (f->vtcm_need - w4_res) : 0u;
+        gen_vtcm_avail = full_avail;
       }
     }
     int rot_strip_stride = 0;
