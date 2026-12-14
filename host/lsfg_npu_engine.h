@@ -77,6 +77,7 @@ typedef struct {
     int sleep_latency;   // 0: 40 us (default), 1: 1000 us. 2 (65535 us) is refused: the engine's history does not survive it
     int duty_active_ms;  // > 0 with duty_period_ms: duty-cycle clock mode, active ms per period. 0 (default): off
     int duty_period_ms;
+    int vtcm_bytes;      // 0 (default): auto (8 MB when available, else 4 MB); > 0: cap VTCM budget (e.g. 4 << 20)
 } lsfg_npu_engine_options;
 
 void lsfg_npu_engine_default_options(lsfg_npu_engine_options *o);
@@ -98,7 +99,7 @@ typedef struct {
 } lsfg_npu_dsp_info;
 int lsfg_npu_engine_query_dsp(const lsfg_npu_rpc *p, uint64_t h, lsfg_npu_dsp_info *info);
 int lsfg_npu_engine_dsp_info(const lsfg_npu_engine *f, lsfg_npu_dsp_info *info);
-enum { LSFG_NPU_ENGINE_VTCM_NEED = 8 << 20 };   // VTCM the per-frame pipeline holds from open to close
+enum { LSFG_NPU_ENGINE_VTCM_NEED = 4 << 20 };   // minimum VTCM the per-frame pipeline holds from open to close
 
 // Opens the session and the per-frame pipeline for a W x H flow with the parameters in params_path
 // (frame_params_<W>x<H>.bin). Returns 0 or an error code; err (may be NULL) receives a message.
@@ -149,6 +150,7 @@ int lsfg_npu_engine_probe_tier2(lsfg_npu_engine *f);
 int lsfg_npu_engine_out_f16(const lsfg_npu_engine *f);
 int lsfg_npu_engine_supports_fd(const lsfg_npu_engine *f);
 int lsfg_npu_engine_threads(const lsfg_npu_engine *f);
+uint32_t lsfg_npu_engine_vtcm_bytes(const lsfg_npu_engine *f);
 
 int lsfg_npu_engine_close(lsfg_npu_engine *f);
 

@@ -20,7 +20,7 @@ contains none of their code or data, and reads the weights from the user's own `
 | A stock AYN Thor | The NPU is switched off |
 | Newer NPUs (8 Gen 3, 8 Elite, 8 Elite Gen 5) | Same output in Qualcomm's simulator, no device tried |
 | Snapdragon 8 Elite handhelds | Apps can't load Qualcomm's NPU library on two of them, according to another project |
-| Others | Not tested. The NPU needs 8 MB of fast memory (VTCM) |
+| Others | Not tested. The NPU needs at least 4 MB of fast memory (VTCM; e.g. Snapdragon 8s Gen 3 / SM8635). Devices with 8 MB keep full frame history resident in VTCM |
 
 ## What's in it
 
