@@ -1711,6 +1711,57 @@ int bac_ensure_state(tf_flow* f, int img_w, int img_h, bool reset) {
   return 0;
 }
 
+int bac_init_auto(tf_flow* f, int img_w, int img_h, const uint8_t* h_in, uint8_t* h_out,
+                  uint8_t* vtcm_ptr, size_t vtcm_bytes, bool force_split) {
+  if (!force_split &&
+      tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                              h_in, h_out, vtcm_ptr, vtcm_bytes)) {
+    f->bac_w4_in_ddr = 0;
+    return 0;
+  }
+  const size_t ddr_need = tf_bac::bac_v2_ddr_scratch_bytes(img_w, img_h, f->threads);
+  if (f->bac_ddr_bytes < ddr_need) {
+    free(f->bac_ddr_scr);
+    f->bac_ddr_scr = (uint8_t*)tf_alloc(ddr_need);
+    f->bac_ddr_bytes = f->bac_ddr_scr ? ddr_need : 0u;
+    if (!f->bac_ddr_scr) return TF_ERR_NOMEM;
+  }
+  const size_t w4_need = tf_bac::bac_v2_w4_bytes(img_w, img_h);
+  const int w4_stride = (int)tf_bac::round128((size_t)(img_w >> 2) + 64u);
+  if (f->bac_w4_ddr_bytes < w4_need) {
+    free(f->bac_w4_ddr);
+    f->bac_w4_ddr = (uint8_t*)tf_alloc(w4_need);
+    f->bac_w4_ddr_bytes = f->bac_w4_ddr ? w4_need : 0u;
+    if (!f->bac_w4_ddr) return TF_ERR_NOMEM;
+  }
+  if (!tf_bac::bac_v2_ctx_init_split(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
+                                     h_in, h_out, vtcm_ptr, vtcm_bytes,
+                                     f->bac_ddr_scr, f->bac_ddr_bytes, f->bac_w4_ddr, w4_stride)) {
+    return TF_ERR_NOMEM;
+  }
+  f->bac_w4_in_ddr = 1;
+  return 0;
+}
+
+size_t gen_r64_vtcm_need(int img_w, int ow, int threads, bool bac, bool rot) {
+  const int w_p64 = tf_gen::round64_i(img_w);
+  const int ow_p64 = tf_gen::round64_i(ow);
+  const int n_xchunks = w_p64 >> 6;
+  const size_t shared = 4u * tf_gen::round128((size_t)w_p64 * 2u) + tf_gen::round128((size_t)n_xchunks * 2u) +
+                        tf_gen::round128((size_t)n_xchunks) + tf_gen::round128((size_t)n_xchunks * 128u) +
+                        32u * 128u + (bac ? 7u * 128u : 0u);
+  const size_t vg_plane_b = tf_gen::round128((size_t)ow_p64 * 2u + 128u);
+  size_t wo = 8u * vg_plane_b + 109u * 128u;
+  if (bac) wo += 4u * tf_gen::round128((size_t)w_p64 + 128u);
+  if (rot) wo += 16u * 128u;
+  const size_t work_total = (size_t)threads * tf_gen::round128(wo);
+  const size_t img_rsw = tf_gen::round128((size_t)(32 + img_w + 2) * 4u);
+  const size_t db_rsw = tf_gen::round128((size_t)(ow + 2) * 4u + 128u);
+  const size_t rings = 2u * tf_gen::round128(65u * img_rsw) + 4u * tf_gen::round128(33u * db_rsw);
+  const size_t rot_b = rot ? (size_t)32u * tf_gen::round128((size_t)img_w * 4u) : 0u;
+  return 128u + shared + work_total + rings + rot_b + 1024u;
+}
+
 void gen_reach_task(void* arg, int task, int) {
   tf_gen::gen_reach_rows(*(tf_gen::GenCtx*)arg, task);
 }
@@ -2032,10 +2083,11 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (rc) return rc;
     uint8_t* h_in = f->bac_h[f->bac_h_idx];
     uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
-    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
-                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
-      return TF_ERR_NOMEM;
-    }
+    // On 4 MB VTCM, use transient v_gather (~28-167 KB) + split DDR scratch so persistent flow history stays intact.
+    uint8_t* b_vt = f->vtcm_4m ? (f->vt + f->v_gather) : (f->vt + f->gen_vtcm_off);
+    const size_t b_vb = f->vtcm_4m ? ((size_t)f->threads * GDST_PER_WORKER * 128u) : (size_t)f->gen_vtcm_bytes;
+    rc = bac_init_auto(f, img_w, img_h, h_in, h_out, b_vt, b_vb, f->vtcm_4m != 0);
+    if (rc) return rc;
     f->bac_ctx->w4_dst = out;
     f->bac_ctx->w4_stride = out_stride;
     const size_t rgbg_b = (size_t)f->bac_ctx->qw * (size_t)f->bac_ctx->qh * 4u;
@@ -2097,8 +2149,19 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     f->bac_w4_valid = 0;
     const uint64_t m0 = tf_ticks();
     tf_mip::MipRgbaPlan mp;
+    uint8_t* mip_vt = f->vt + f->gen_vtcm_off;
+    size_t mip_vb = f->gen_vtcm_bytes;
+    if (f->vtcm_4m) {
+      const int fast11 = (f->W == img_w && f->H == img_h && ris > 0.99999f && ris < 1.00001f) ? 1 : 0;
+      const size_t mip_need = tf_mip::mip_rgba_scratch_bytes(img_w, f->W, fast11, f->threads);
+      if (!f->vtcm_valid || f->gen_vtcm_off == 0 || f->gen_vtcm_bytes < mip_need) {
+        f->vtcm_valid = 0;
+        mip_vt = f->vt;
+        mip_vb = f->vtcm_need;
+      }
+    }
     if (!tf_mip::mip_rgba_plan_init(mp, cur, cur_stride, img_w, img_h, f->W, f->H, ris, f->mip_buf,
-                                    f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes, f->threads)) {
+                                    mip_vt, mip_vb, f->threads)) {
       return TF_ERR_NOMEM;
     }
     rc = tf_pool_run(&e->pool, mip_stripe_task, &mp, mp.n_stripes);
@@ -2124,6 +2187,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
 
   if (flags & TFR_RESET) {
     f->hist = 0;
+    f->vtcm_valid = 0;
     f->bac_was_on = 0;
     if (do_bac) bac_ensure_state(f, img_w, img_h, true);
   }
@@ -2147,7 +2211,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
       uint8_t* h_in = f->bac_h[f->bac_h_idx];
       uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
       const uint32_t dag_free = f->flow_vtcm_end < f->vtcm_need ? (f->vtcm_need - f->flow_vtcm_end) : 0u;
-      if ((f->debug_bits & 8192) &&
+      if (!f->vtcm_4m && (f->debug_bits & 8192) &&
           tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
                                   h_in, h_out, f->vt + f->flow_vtcm_end, dag_free)) {
         f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
@@ -2183,10 +2247,12 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
   } else if (bac_need_seq && st[TFR_ST_RAN]) {
     uint8_t* h_in = f->bac_h[f->bac_h_idx];
     uint8_t* h_out = f->bac_h[f->bac_h_idx ^ 1];
-    if (!tf_bac::bac_v2_ctx_init(*f->bac_ctx, &tf_bac::kBacRun4V2, 2, img_w, img_h, f->threads,
-                                 h_in, h_out, f->vt + f->gen_vtcm_off, f->gen_vtcm_bytes)) {
-      return TF_ERR_NOMEM;
-    }
+    // On 4 MB VTCM, use transient v_gather (~28-167 KB) + split DDR scratch + DDR w4 so persistent history stays intact
+    // and w4 survives TFR_GEN_ONLY even when Stage 3 reclaims the full 4 MB VTCM.
+    uint8_t* b_vt = f->vtcm_4m ? (f->vt + f->v_gather) : (f->vt + f->gen_vtcm_off);
+    const size_t b_vb = f->vtcm_4m ? ((size_t)f->threads * GDST_PER_WORKER * 128u) : (size_t)f->gen_vtcm_bytes;
+    rc = bac_init_auto(f, img_w, img_h, h_in, h_out, b_vt, b_vb, f->vtcm_4m != 0);
+    if (rc) return rc;
     f->bac_ctx->prev = prev; f->bac_ctx->prev_stride = prev_stride;
     f->bac_ctx->cur  = cur;  f->bac_ctx->cur_stride  = cur_stride;
     BacBandArgV2 ba = {f->bac_ctx, nullptr, nullptr, nullptr, nullptr, f->threads, 0, 0};
@@ -2215,7 +2281,18 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     const float t = (ts_den == 0) ? 0.5f : ((float)ts_num / (float)ts_den);
     const Level& l0 = f->lv[0];
     const size_t w4_res = bac_ready ? f->bac_ctx->w4_reserve_bytes : 0u;
-    const size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
+    uint8_t* gen_vt = f->vt + f->gen_vtcm_off;
+    size_t gen_vtcm_avail = (f->gen_vtcm_bytes > w4_res) ? (f->gen_vtcm_bytes - w4_res) : 0u;
+    if (f->vtcm_4m) {
+      const size_t need_r64 = gen_r64_vtcm_need(img_w, l0.w, f->threads, bac_ready, out_rot != 0);
+      if (f->vtcm_4m != 1 || f->gen_vtcm_off == 0 || gen_vtcm_avail < need_r64) {
+        // Reclaim the full 4 MB VTCM for Stage 3 so 1080p/1440p run at R=128 and 4K at R=64.
+        // Next flow call reloads prev (and cur on gen_only) from DDR backing stores.
+        f->vtcm_valid = 0;
+        gen_vt = f->vt;
+        gen_vtcm_avail = (f->vtcm_need > w4_res) ? (f->vtcm_need - w4_res) : 0u;
+      }
+    }
     int rot_strip_stride = 0;
     if (out_rot) {
       rot_strip_stride = (int)tf_gen::round128((size_t)img_w * 4u);
@@ -2235,7 +2312,7 @@ extern "C" int tf_flow_run_frame_gen_ex(tf_flow* f, tf_engine* e,
     if (!tf_gen::gen_ctx_init(*f->gen_ctx, prev, prev_stride, cur, cur_stride, out, out_stride, img_w, img_h,
                               l0.outg + fc::MARGIN, l0.outda + fc::MARGIN, l0.outdb + fc::MARGIN,
                               l0.w, l0.h, l0.ps16, t, ris,
-                              f->vt + f->gen_vtcm_off, gen_vtcm_avail, f->threads,
+                              gen_vt, gen_vtcm_avail, f->threads,
                               bac_ready ? f->bac_ctx->w4_vtcm : nullptr,
                               bac_ready ? f->bac_ctx->w4_vstride : 0,
                               bac_ready ? tf_bac::kBacRun4V2.exp_lut : nullptr,
